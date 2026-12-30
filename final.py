@@ -1,7 +1,7 @@
 import hashlib
 import os
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 import streamlit as st
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -22,7 +22,7 @@ SCHEMA = [
         full_name TEXT NOT NULL,
         role TEXT NOT NULL,
         is_active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )""",
     """CREATE TABLE IF NOT EXISTS parents (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,7 +53,7 @@ SCHEMA = [
         staff_id INTEGER NOT NULL,
         payment_method TEXT NOT NULL,
         total REAL NOT NULL,
-        created_at TEXT DEFAULT (datetime('now', 'localtime')),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (student_id) REFERENCES students(id),
         FOREIGN KEY (staff_id) REFERENCES users(id)
     )""",
@@ -87,70 +87,48 @@ def _open_conn():
     return conn
 
 
-def db():
-    conn = st.session_state.get("conn")
-    if conn is None:
-        conn = _open_conn()
-        st.session_state["conn"] = conn
-    else:
-        try:
-            conn.execute("SELECT 1")
-        except sqlite3.Error:
-            conn = _open_conn()
-            st.session_state["conn"] = conn
-    return conn
-
-
 def select(sql, args=(), one=False):
-    cur = db().cursor()
+    conn = _open_conn()
     try:
-        cur.execute(sql, args)
+        cur = conn.execute(sql, args)
         rows = [dict(r) for r in cur.fetchall()]
-        if one:
-            return rows[0] if rows else None
-        return rows
+        return (rows[0] if rows else None) if one else rows
     finally:
-        cur.close()
+        conn.close()
 
 
 def run(sql, args=()):
-    conn = db()
-    cur = conn.cursor()
+    conn = _open_conn()
     try:
-        cur.execute(sql, args)
+        cur = conn.execute(sql, args)
         conn.commit()
         return cur.lastrowid
     finally:
-        cur.close()
+        conn.close()
 
 
 def transact(work):
-    conn = db()
-    cur = conn.cursor()
+    conn = _open_conn()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        result = work(cur)
+        result = work(conn)
         conn.commit()
         return result
     except BaseException:
         conn.rollback()
         raise
     finally:
-        cur.close()
+        conn.close()
 
 
 @st.cache_resource
 def setup():
     conn = _open_conn()
-    cur = conn.cursor()
     try:
         for sql in SCHEMA:
-            cur.execute(sql)
+            conn.execute(sql)
         conn.commit()
-        cur.execute("SELECT COUNT(*) AS c FROM users")
-        fresh = cur.fetchone()["c"] == 0
+        fresh = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
     finally:
-        cur.close()
         conn.close()
 
     if fresh:
@@ -161,24 +139,20 @@ def setup():
         add_user("S01", "KID1", "student123", "student", "STU-1001", 500, pid)
         add_user("S02", "KID2", "student123", "student", "STU-1002", 400, pid)
         add_user("S03", "KID3", "student123", "student", "STU-1003", 300, pid)
-
         for item in MENU:
-            run("INSERT INTO menu_items (name, category, price) VALUES (?, ?, ?)", item)
-
+            run("INSERT INTO menu_items (name, category, price) VALUES (?,?,?)", item)
     return True
 
 
 def hash_pw(password, salt=None):
     salt = salt or os.urandom(16).hex()
-    digest = hashlib.scrypt(password.encode(), salt=salt.encode(), n=2**14, r=8, p=1, maxmem=2**26).hex()
-    return salt + "$" + digest
+    return salt + "$" + hashlib.scrypt(
+        password.encode(), salt=salt.encode(), n=2**14, r=8, p=1, maxmem=2**26
+    ).hex()
 
 
 def verify(password, stored):
-    parts = stored.split("$", 1)
-    if len(parts) != 2:
-        return False
-    return hashlib.compare_digest(hash_pw(password, parts[0]), stored)
+    return hash_pw(password, stored.split("$")[0]) == stored
 
 
 def money(x):
@@ -186,22 +160,20 @@ def money(x):
 
 
 def usage(s):
-    cd = s["current_due"]
-    cl = s["credit_limit"]
+    cd, cl = float(s["current_due"]), float(s["credit_limit"])
     if cd <= 0:
         return 0.0
-    if cl > 0:
-        return float(cd / cl)
-    return 1.0
+    return float(cd / cl) if cl > 0 else 1.0
 
 
 def check(s, total):
-    new_due = s["current_due"] + total
-    if new_due > s["credit_limit"]:
-        left = max(s["credit_limit"] - s["current_due"], 0)
+    new_due = float(s["current_due"]) + float(total)
+    cl = float(s["credit_limit"])
+    if new_due > cl:
+        left = max(cl - float(s["current_due"]), 0)
         return False, f"Blocked: {money(total)} is more than the available credit ({money(left)})."
-    if s["credit_limit"] > 0 and (new_due / s["credit_limit"]) >= WARN:
-        return True, f"Warning: this brings credit usage to {float(new_due / s['credit_limit']):.0%}."
+    if cl > 0 and new_due / cl >= WARN:
+        return True, f"Warning: this brings credit usage to {float(new_due / cl):.0%}."
     return True, ""
 
 
@@ -217,19 +189,22 @@ def add_user(username, name, password, role, code="", limit=500, parent_id=None,
     if role == "student" and not code.strip():
         raise ValueError("Students need a student ID.")
 
-    def work(cur):
-        cur.execute(
-            "INSERT INTO users (username, password_hash, full_name, role) VALUES (?, ?, ?, ?)",
+    def work(conn):
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash, full_name, role) VALUES (?,?,?,?)",
             (username, hash_pw(password), name.strip(), role),
         )
         uid = cur.lastrowid
         if role == "student":
-            cur.execute(
-                "INSERT INTO students (user_id, parent_id, student_code, credit_limit) VALUES (?, ?, ?, ?)",
-                (uid, parent_id, code.strip().upper(), limit),
+            conn.execute(
+                "INSERT INTO students (user_id, parent_id, student_code, credit_limit) VALUES (?,?,?,?)",
+                (uid, parent_id, code.strip().upper(), float(limit)),
             )
         elif role == "parent":
-            cur.execute("INSERT INTO parents (user_id, phone) VALUES (?, ?)", (uid, phone or None))
+            conn.execute(
+                "INSERT INTO parents (user_id, phone) VALUES (?,?)",
+                (uid, phone or None),
+            )
 
     try:
         transact(work)
@@ -240,28 +215,25 @@ def add_user(username, name, password, role, code="", limit=500, parent_id=None,
 def place_order(user, cart, method, student_id):
     if user["role"] not in ("staff", "admin"):
         raise PermissionError("You can't create orders.")
-    if not cart:
-        raise ValueError("Add at least one item to the order.")
 
-    def work(cur):
+    def work(conn):
         placeholders = ", ".join(["?"] * len(cart))
-        sql = f"SELECT id, name, price FROM menu_items WHERE is_available = 1 AND id IN ({placeholders})"
-        cur.execute(sql, list(cart.keys()))
-        items = {row["id"]: dict(row) for row in cur.fetchall()}
-
+        rows = conn.execute(
+            f"SELECT id, name, price FROM menu_items WHERE is_available = 1 AND id IN ({placeholders})",
+            list(cart),
+        ).fetchall()
+        items = {r["id"]: dict(r) for r in rows}
         if len(items) != len(cart):
             raise ValueError("One of the items is unavailable. Refresh the menu and try again.")
 
-        total = sum(items[item_id]["price"] * qty for item_id, qty in cart.items())
-
+        total = sum(float(items[item_id]["price"]) * qty for item_id, qty in cart.items())
         student = None
         new_due = None
         if student_id:
-            cur.execute(
+            row = conn.execute(
                 "SELECT s.*, u.is_active FROM students s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
                 (student_id,),
-            )
-            row = cur.fetchone()
+            ).fetchone()
             student = dict(row) if row else None
             if not student or not student["is_active"]:
                 raise ValueError("Student account not found or inactive.")
@@ -272,24 +244,26 @@ def place_order(user, cart, method, student_id):
             allowed, message = check(student, total)
             if not allowed:
                 raise ValueError(message)
-            new_due = student["current_due"] + total
+            new_due = float(student["current_due"]) + total
 
-        cur.execute(
-            "INSERT INTO orders (student_id, staff_id, payment_method, total) VALUES (?, ?, ?, ?)",
+        cur = conn.execute(
+            "INSERT INTO orders (student_id, staff_id, payment_method, total) VALUES (?,?,?,?)",
             (student_id, user["id"], method, total),
         )
         order_id = cur.lastrowid
 
         for item_id, qty in cart.items():
             menu_row = items[item_id]
-            cur.execute(
-                "INSERT INTO order_items (order_id, item_name, unit_price, quantity) VALUES (?, ?, ?, ?)",
-                (order_id, menu_row["name"], menu_row["price"], qty),
+            conn.execute(
+                "INSERT INTO order_items (order_id, item_name, unit_price, quantity) VALUES (?,?,?,?)",
+                (order_id, menu_row["name"], float(menu_row["price"]), qty),
             )
 
         if new_due is not None:
-            cur.execute("UPDATE students SET current_due = ? WHERE id = ?", (new_due, student_id))
-
+            conn.execute(
+                "UPDATE students SET current_due = ? WHERE id = ?",
+                (new_due, student_id),
+            )
         return order_id, total, new_due
 
     return transact(work)
@@ -297,13 +271,13 @@ def place_order(user, cart, method, student_id):
 
 def set_limit(user, student_id, new_limit):
     student = select(
-        "SELECT s.*, p.user_id AS parent_user FROM students s LEFT JOIN parents p ON p.id = s.parent_id WHERE s.id = ?",
+        "SELECT s.*, p.user_id AS parent_user FROM students s "
+        "LEFT JOIN parents p ON p.id = s.parent_id WHERE s.id = ?",
         (student_id,),
         one=True,
     )
     if not student:
         raise ValueError("Student not found.")
-
     if user["role"] == "parent":
         if student["parent_user"] != user["id"]:
             raise PermissionError("You can only change limits for your own linked student.")
@@ -316,8 +290,51 @@ def set_limit(user, student_id, new_limit):
             raise ValueError(f"Admin cap is {money(ADMIN_MAX)}.")
     else:
         raise PermissionError("You do not have permission to change credit limits.")
+    run("UPDATE students SET credit_limit = ? WHERE id = ?", (float(new_limit), student_id))
 
-    run("UPDATE students SET credit_limit = ? WHERE id = ?", (new_limit, student_id))
+
+CSS = """<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap');
+.stApp, .stApp p, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp li, .stApp input, .stApp button
+{ font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+.block-container { max-width: 1150px; padding-top: 2rem; }
+
+/* pure black everywhere */
+.stApp, [data-testid="stHeader"], section[data-testid="stSidebar"] { background: #000000 !important; }
+section[data-testid="stSidebar"] { border-right: 1px solid #00E5FF; }
+.stApp, .stApp p, .stApp label, .stApp li, [data-baseweb="select"] * { color: #E6FFFF; }
+.stApp h1, .stApp h2, .stApp h3 { color: #00E5FF; }
+
+/* cards */
+[data-testid="stMetric"] { border: 1px solid #00E5FF; background: #000000; border-radius: 10px; padding: 12px 16px; }
+[data-testid="stMetricValue"] { font-family: 'IBM Plex Mono', monospace; color: #00E5FF; }
+
+/* buttons: cyan fill for main actions, cyan outline for the rest */
+.stApp button[data-testid="stBaseButton-primary"], .stApp button[data-testid="stBaseButton-primaryFormSubmit"]
+{ background: #00E5FF !important; color: #000000 !important; border: none !important; font-weight: 600; }
+.stApp button[data-testid="stBaseButton-secondary"], .stApp button[data-testid="stBaseButton-secondaryFormSubmit"]
+{ background: #000000 !important; color: #00E5FF !important; border: 1px solid #00E5FF !important; }
+
+/* inputs, dropdown lists, forms, expanders, tables */
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div
+{ background: #000000 !important; border: 1px solid #13616B !important; }
+[data-baseweb="popover"] ul, [data-baseweb="popover"] li { background: #000000 !important; color: #E6FFFF !important; }
+[data-testid="stNumberInput"] button { background: #000000 !important; color: #00E5FF !important; }
+.stApp input, .stApp textarea { color: #E6FFFF !important; -webkit-text-fill-color: #E6FFFF !important; }
+[data-testid="stForm"], [data-testid="stExpander"] { background: #000000; border: 1px solid #13616B !important; border-radius: 10px; }
+[data-testid="stDataFrame"] { border: 1px solid #13616B; border-radius: 10px; }
+
+/* tabs */
+button[data-baseweb="tab"][aria-selected="true"] p { color: #00E5FF; }
+[data-baseweb="tab-highlight"] { background: #00E5FF; }
+
+/* hide the deploy button and loading animation, but keep the sidebar button */
+[data-testid="stDeployButton"], .stAppDeployButton, [data-testid="stStatusWidget"],
+[data-testid="stDecoration"], #MainMenu, [data-testid="stMainMenu"], footer { display: none !important; }
+[data-testid="stSidebarCollapsedControl"], [data-testid="stExpandSidebarButton"]
+{ display: flex !important; visibility: visible !important; }
+[data-stale="true"] { opacity: 1 !important; }
+</style>"""
 
 
 def flash(text, warn=False):
@@ -340,7 +357,7 @@ def credit_view(s, who="You have"):
     cols = st.columns(4)
     cols[0].metric("Credit limit", money(s["credit_limit"]))
     cols[1].metric("Current due", money(s["current_due"]))
-    cols[2].metric("Available", money(max(s["credit_limit"] - s["current_due"], 0)))
+    cols[2].metric("Available", money(max(float(s["credit_limit"]) - float(s["current_due"]), 0)))
     cols[3].metric("Used", f"{u:.0%}")
     st.progress(min(u, 1.0))
     if u >= 1:
@@ -351,18 +368,16 @@ def credit_view(s, who="You have"):
 
 def history(student_id):
     st.subheader("Purchases")
-    show(
-        select(
-            "SELECT o.id AS 'Order', o.created_at AS 'When', "
-            "GROUP_CONCAT(i.quantity || '× ' || i.item_name, ', ') AS 'Items', "
-            "o.payment_method AS 'Paid with', o.total AS 'Total' "
-            "FROM orders o JOIN order_items i ON i.order_id = o.id "
-            "WHERE o.student_id = ? GROUP BY o.id, o.created_at, o.payment_method, o.total "
-            "ORDER BY o.created_at DESC LIMIT 100",
-            (student_id,),
-        ),
-        ["Total"],
+    rows = select(
+        "SELECT o.id AS [Order], o.created_at AS [When], "
+        "GROUP_CONCAT(i.quantity || '× ' || i.item_name, ', ') AS [Items], "
+        "o.payment_method AS [Paid with], o.total AS [Total] "
+        "FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "WHERE o.student_id = ? GROUP BY o.id, o.created_at, o.payment_method, o.total "
+        "ORDER BY o.created_at DESC LIMIT 100",
+        (student_id,),
     )
+    show(rows, ["Total"])
 
 
 def pick_student(key, walk_in=False):
@@ -406,35 +421,24 @@ def student_page(user):
 def parent_page(user):
     st.title(f"Hello, {user['full_name'].split()[0]}")
     kids = select(
-        "SELECT s.*, u.full_name FROM students s "
-        "JOIN parents p ON p.id = s.parent_id JOIN users u ON u.id = s.user_id "
-        "WHERE p.user_id = ? ORDER BY u.full_name",
+        "SELECT s.*, u.full_name FROM students s JOIN parents p ON p.id = s.parent_id "
+        "JOIN users u ON u.id = s.user_id WHERE p.user_id = ? ORDER BY u.full_name",
         (user["id"],),
     )
     if not kids:
         st.info("No students are linked to your account yet. Ask the café admin to link your child.")
         return
-
     by_id = {child["id"]: child for child in kids}
     if len(kids) > 1:
         selected_id = st.selectbox("Child", list(by_id.keys()), format_func=lambda cid: by_id[cid]["full_name"])
         kid = by_id[selected_id]
     else:
         kid = kids[0]
-
-    first_name = kid["full_name"].split()[0]
-    credit_view(kid, f"{first_name} has")
-
+    credit_view(kid, f"{kid['full_name'].split()[0]} has")
     st.subheader("Credit limit")
     st.caption(f"Choose from the current due ({money(kid['current_due'])}) up to {money(PARENT_MAX)}.")
     with st.form(f"limit_{kid['id']}_{kid['credit_limit']}"):
-        new_limit = st.number_input(
-            "New limit",
-            min_value=0.0,
-            max_value=float(PARENT_MAX),
-            value=float(kid["credit_limit"]),
-            step=50.0,
-        )
+        new_limit = st.number_input("New limit", 0.0, float(PARENT_MAX), float(kid["credit_limit"]), 50.0)
         save = st.form_submit_button("Save limit", type="primary")
     if save:
         try:
@@ -461,18 +465,20 @@ def order_page(user):
             with tab:
                 for menu_item in menu:
                     if menu_item["category"] == cat:
-                        label = f"{menu_item['name']} · {money(menu_item['price'])}"
-                        st.number_input(label, min_value=0, max_value=50, key=f"q{v}_{menu_item['id']}")
-
+                        st.number_input(
+                            f"{menu_item['name']} · {money(menu_item['price'])}",
+                            min_value=0,
+                            max_value=50,
+                            key=f"q{v}_{menu_item['id']}",
+                        )
     by_id = {m["id"]: m for m in menu}
-    cart = {item_id: st.session_state.get(f"q{v}_{item_id}", 0) for item_id in by_id if st.session_state.get(f"q{v}_{item_id}", 0) > 0}
-    total = sum(by_id[item_id]["price"] * qty for item_id, qty in cart.items())
-
+    cart = {iid: st.session_state.get(f"q{v}_{iid}", 0) for iid in by_id if st.session_state.get(f"q{v}_{iid}", 0) > 0}
+    total = sum(float(by_id[iid]["price"]) * qty for iid, qty in cart.items())
     with right:
         credit = st.radio("Payment", ["Student credit", "Cash"], horizontal=True, key=f"p{v}") == "Student credit"
         student = pick_student(f"s{v}", walk_in=not credit)
         for i, n in cart.items():
-            st.write(f"{n} × {by_id[i]['name']} — {money(by_id[i]['price'] * n)}")
+            st.write(f"{n} × {by_id[i]['name']} — {money(float(by_id[i]['price']) * n)}")
         st.subheader(f"Total {money(total)}")
         ok, note = bool(cart), ""
         if credit and not student:
@@ -484,12 +490,7 @@ def order_page(user):
                 (st.warning if ok else st.error)(note)
         if st.button("Place order", type="primary", disabled=not ok, key=f"b{v}"):
             try:
-                order_id, tot, due = place_order(
-                    user,
-                    cart,
-                    "credit" if credit else "cash",
-                    student["id"] if student else None,
-                )
+                order_id, tot, due = place_order(user, cart, "credit" if credit else "cash", student["id"] if student else None)
             except (ValueError, PermissionError) as e:
                 st.error(str(e))
             else:
@@ -512,12 +513,11 @@ def students_page(user):
 def today_page(user):
     st.title("Today's orders")
     rows = select(
-        "SELECT o.id AS 'Order', o.created_at AS 'Time', COALESCE(u.full_name, 'Walk-in') AS 'Customer', "
-        "GROUP_CONCAT(i.quantity || '× ' || i.item_name, ', ') AS 'Items', "
-        "o.payment_method AS 'Paid with', o.total AS 'Total' "
-        "FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "SELECT o.id AS [Order], o.created_at AS [Time], COALESCE(u.full_name, 'Walk-in') AS [Customer], "
+        "GROUP_CONCAT(i.quantity || '× ' || i.item_name, ', ') AS [Items], o.payment_method AS [Paid with], "
+        "o.total AS [Total] FROM orders o JOIN order_items i ON i.order_id = o.id "
         "LEFT JOIN students s ON s.id = o.student_id LEFT JOIN users u ON u.id = s.user_id "
-        "WHERE date(o.created_at) = date('now', 'localtime') "
+        "WHERE DATE(o.created_at) = DATE('now', 'localtime') "
         "GROUP BY o.id, o.created_at, u.full_name, o.payment_method, o.total "
         "ORDER BY o.created_at DESC"
     )
@@ -528,12 +528,11 @@ def today_page(user):
 def overview_page(user):
     st.title("Overview")
     t = select(
-        "SELECT COALESCE(SUM(total), 0) AS sales, COUNT(*) AS n FROM orders "
-        "WHERE date(created_at) = date('now', 'localtime')",
+        "SELECT COALESCE(SUM(total),0) AS sales, COUNT(*) AS n FROM orders WHERE DATE(created_at) = DATE('now', 'localtime')",
         one=True,
     )
     d = select(
-        "SELECT COALESCE(SUM(current_due), 0) AS due, "
+        "SELECT COALESCE(SUM(current_due),0) AS due, "
         "COALESCE(SUM(CASE WHEN current_due > 0 AND current_due >= credit_limit * ? THEN 1 ELSE 0 END), 0) AS near "
         "FROM students",
         (WARN,),
@@ -549,9 +548,9 @@ def overview_page(user):
     with left:
         st.subheader("Revenue, last 14 days")
         rows = select(
-            "SELECT date(created_at) AS day, SUM(total) AS revenue FROM orders "
-            "WHERE date(created_at) >= date('now', 'localtime', '-13 days') "
-            "GROUP BY date(created_at) ORDER BY day"
+            "SELECT DATE(created_at) AS day, SUM(total) AS revenue FROM orders "
+            "WHERE DATE(created_at) >= DATE('now', 'localtime', '-13 days') "
+            "GROUP BY DATE(created_at) ORDER BY day"
         )
         if rows:
             st.bar_chart([{"day": str(r["day"]), "revenue": float(r["revenue"])} for r in rows], x="day", y="revenue")
@@ -568,10 +567,10 @@ def overview_page(user):
     st.subheader("Outstanding balances")
     show(
         select(
-            "SELECT u.full_name AS 'Student', s.student_code AS 'ID', s.credit_limit AS 'Limit', "
-            "s.current_due AS 'Due', "
-            "CASE WHEN s.credit_limit > 0 THEN ROUND(s.current_due / s.credit_limit * 100) ELSE 0 END AS 'Used %' "
-            "FROM students s JOIN users u ON u.id = s.user_id WHERE s.current_due > 0 ORDER BY s.current_due DESC"
+            "SELECT u.full_name AS [Student], s.student_code AS [ID], s.credit_limit AS [Limit], s.current_due AS [Due], "
+            "ROUND(s.current_due / NULLIF(s.credit_limit, 0) * 100) AS [Used %] "
+            "FROM students s JOIN users u ON u.id = s.user_id "
+            "WHERE s.current_due > 0 ORDER BY s.current_due DESC"
         ),
         ["Limit", "Due"],
     )
@@ -645,23 +644,9 @@ def users_page(user):
 def menu_page(user):
     st.title("Menu")
     items = select("SELECT * FROM menu_items ORDER BY category, name")
-    formatted_items = [
-        {
-            "Item": m["name"],
-            "Category": m["category"],
-            "Price": m["price"],
-            "Available": bool(m["is_available"]),
-        }
-        for m in items
-    ]
-    show(formatted_items, ["Price"])
-
+    show([{"Item": m["name"], "Category": m["category"], "Price": m["price"], "Available": bool(m["is_available"])} for m in items], ["Price"])
     by_id = {m["id"]: m for m in items}
-    pick = st.selectbox(
-        "Add or edit",
-        [None] + list(by_id),
-        format_func=lambda i: "+ New item" if i is None else by_id[i]["name"],
-    )
+    pick = st.selectbox("Add or edit", [None] + list(by_id), format_func=lambda i: "+ New item" if i is None else by_id[i]["name"])
     cur = by_id.get(pick, {"name": "", "category": "", "price": 0, "is_available": 1})
     with st.form(f"item_{pick}"):
         c1, c2, c3 = st.columns([2, 1, 1])
@@ -676,13 +661,13 @@ def menu_page(user):
             try:
                 if pick is None:
                     run(
-                        "INSERT INTO menu_items (name, category, price, is_available) VALUES (?, ?, ?, ?)",
-                        (name.strip(), cat.strip(), price, int(available)),
+                        "INSERT INTO menu_items (name, category, price, is_available) VALUES (?,?,?,?)",
+                        (name.strip(), cat.strip(), float(price), int(available)),
                     )
                 else:
                     run(
                         "UPDATE menu_items SET name = ?, category = ?, price = ?, is_available = ? WHERE id = ?",
-                        (name.strip(), cat.strip(), price, int(available), pick),
+                        (name.strip(), cat.strip(), float(price), int(available), pick),
                     )
             except sqlite3.IntegrityError:
                 st.error("Another item already uses that name.")
@@ -720,23 +705,15 @@ def login_page():
         with st.expander("Demo accounts"):
             st.markdown(
                 "`admin` / `admin123`  \n`staff` / `staff123`  \n`parent` / `parent123`  \n"
-                "`S01`, `S02`, `S03` (students) / `student123`"
+                "`S01`, `S02`, `S03` `(students)` / `student123`"
             )
 
 
 def main():
-    try:
-        setup()
-        uid = st.session_state.get("uid")
-        user = (
-            select("SELECT id, username, full_name, role FROM users WHERE id = ? AND is_active = 1", (uid,), one=True)
-            if uid
-            else None
-        )
-    except sqlite3.Error as e:
-        st.error(f"SQLite error: {e}")
-        st.stop()
-
+    st.markdown(CSS, unsafe_allow_html=True)
+    setup()
+    uid = st.session_state.get("uid")
+    user = select("SELECT id, username, full_name, role FROM users WHERE id = ? AND is_active = 1", (uid,), one=True) if uid else None
     if not user:
         login_page()
         return
@@ -748,7 +725,6 @@ def main():
         if st.button("Sign out"):
             st.session_state.pop("uid", None)
             st.rerun()
-
     msg = st.session_state.pop("msg", None)
     if msg:
         (st.warning if msg[1] else st.success)(msg[0])
